@@ -9,6 +9,23 @@ import numpy as np
 from cord_debond.platform import PlatformHandler, solve_case
 
 
+def test_launcher_opens_the_assigned_local_port(monkeypatch, capsys):
+    import webbrowser
+
+    from cord_debond.platform import main
+
+    opened = []
+    served = []
+    monkeypatch.setattr(webbrowser, "open", opened.append)
+    monkeypatch.setattr(
+        ThreadingHTTPServer, "serve_forever", lambda server: served.append(server.server_port)
+    )
+    main(["--port", "0", "--open-browser"])
+    assert len(served) == 1 and 0 < served[0] <= 65535
+    assert opened == [f"http://localhost:{served[0]}"]
+    assert capsys.readouterr().out.strip() == opened[0]
+
+
 def test_pullout_keeps_every_slip_profile_and_the_friction_wake():
     reference = solve_case(25.0, 0.0, 0.0, "pullout")
     np.testing.assert_allclose(
@@ -102,6 +119,7 @@ def test_layer_lab_routes_and_validation():
             for route, word in [
                 ("/", "lab.js"),
                 ("/lab.js", "/api/layers"),
+                ("/relaxation.js", "/api/relaxation"),
                 ("/lab.css", ".charts"),
                 ("/classic", "/api/solve"),
             ]:
@@ -115,6 +133,15 @@ def test_layer_lab_routes_and_validation():
             last = result["points"][-1]
             assert abs(last["f"] - 361.91147) < 1e-4
             assert abs(last["axial"][-1] - last["f"]) < 1e-8
+            status, data = request("POST", "/api/layers", '{"pressure_mpa":8,"finite":true}')
+            tail = json.loads(data)["points"][-1]
+            assert status == 200 and tail["stage"] == "out" and tail["slip"][-1] is None
+            status, data = request("POST", "/api/relaxation", '{"spectrum":"yang3"}')
+            hold = json.loads(data)
+            assert status == 200 and len(hold["fractions"]) == 3
+            assert hold["points"][-1]["force_N"] < hold["points"][hold["ramp_end"]]["force_N"]
+            for bad in ("[]", '{"hold":NaN}', '{"inputs":null}', '{"ramp":true}'):
+                assert request("POST", "/api/relaxation", bad)[0] == 400
             for payload in ("[]", '{"layer":NaN}', '{"radius":1.2}', '{"layer":null}', "bad"):
                 assert request("POST", "/api/layers", payload)[0] == 400
             assert request("POST", "/api/layers", "", {"Content-Length": "bad"})[0] == 400

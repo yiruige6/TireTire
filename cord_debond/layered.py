@@ -58,16 +58,19 @@ class TestRig:
 
     free_ea (N) overrides the embedded EA for a separately measured taut cord.
     Zero uses the temperature-adjusted axial rigidity of the embedded segment.
+    A positive support_length (mm) adds the second, elastic embedment of an
+    H specimen. The gap between its blocks is counted once in free_length.
     """
 
     free_length: float = 0.0
     frame_compliance: float = 0.0
     free_ea: float = 0.0
+    support_length: float = 0.0
 
     def __post_init__(self):
-        for value in (self.free_length, self.frame_compliance, self.free_ea):
+        for value in (self.free_length, self.frame_compliance, self.free_ea, self.support_length):
             if not isfinite(value) or value < 0:
-                raise ValueError("外露长度、机架柔度和外露段轴向刚度须为非负有限数")
+                raise ValueError("外露长度、机架柔度、外露段轴向刚度和支承端埋长须为非负有限数")
 
     @classmethod
     def from_gauge_tests(cls, free_length, gauges, stiffness):
@@ -149,9 +152,6 @@ class LayeredPullout:
         self.rig = rig or TestRig()
         self.free_c = self.rig.free_length / (self.rig.free_ea or self.EA)
         self.frame_c = self.rig.frame_compliance / 1000
-        self.external_c = self.free_c + self.frame_c
-        if not isfinite(self.external_c * self.EA):
-            raise ValueError("加载系统柔度超出数值范围")
         # Same force per axial length in each annulus, referenced to steel area.
         mid = s.radius + s.layer
         self.ca = s.radius * log1p(s.layer / s.radius) / (s.layer_g * shear)
@@ -180,9 +180,20 @@ class LayeredPullout:
             self.omega = 0.0
         else:
             self.omega = sqrt(self.q * (self.tau - self.residual) / (self.uf - self.u0))
-        if not isfinite(self.beta * self.L) or self.beta * self.L > 300:
+        if not isfinite(self.beta * self.L) or self.beta * max(self.L, self.rig.support_length) > 300:
             raise ValueError("长度超过当前剪滞模型的数值范围")
         self.initial_stiffness = self.EA * self.beta * tanh(self.beta * self.L)
+        # The remote embedment carries the same force in series. Its end
+        # compliance comes from a free-tip shear-lag solution, not L / EA.
+        self.support_c = 0.0
+        if self.rig.support_length:
+            support_k = self.EA * self.beta * tanh(self.beta * self.rig.support_length)
+            if support_k <= 0:
+                raise ValueError("支承端埋长过小")
+            self.support_c = 1 / support_k
+        self.external_c = self.free_c + self.frame_c + self.support_c
+        if not isfinite(self.external_c * self.EA):
+            raise ValueError("加载系统柔度超出数值范围")
         self.apparent_stiffness = 1 / (1 / self.initial_stiffness + self.external_c)
         self.onset = self.elastic(self.u0)
         self.stop = 1.0 if self.jump else 2.0
@@ -191,6 +202,11 @@ class LayeredPullout:
         self.limit = self.stop if turn == 1.0 else turn
         self.fold = self.front(self.limit)
         self.peak = self.front(self.peak_progress)
+        if self.support_c * self.peak.force >= self.u0 * (1 - 1e-12):
+            raise ValueError(
+                "支承端可能在试验端峰值前或同时损伤，无法假定其保持弹性。"
+                "请核对两端埋长，双端损伤需另建模型"
+            )
         self.landing = None
         if self.limit < self.stop and self.front(self.stop).travel > self.fold.travel:
             # Pressure may leave a partially softened stable branch after the jump.
@@ -202,13 +218,16 @@ class LayeredPullout:
     def elastic(self, u):
         if not 0 <= u <= self.u0:
             raise ValueError("位移超出弹性段")
+        # Match the operation order of front(0). When failure is immediate,
+        # even one ulp of travel would put the two states on different sides.
+        slope = self.beta * u * tanh(self.beta * self.L)
         return self._state(
             self.L,
             self.L,
             u,
-            self.beta * u * tanh(self.beta * self.L),
+            slope,
             u,
-            self.EA * self.beta * u * tanh(self.beta * self.L),
+            self.EA * slope,
             "elastic",
         )
 
@@ -370,6 +389,30 @@ class LayeredPullout:
             "traction": t,
             "axial": self.EA * v,
             "softening": progress,
+        }
+
+    def support_fields(self, point, z):
+        """Intact H-side magnitudes, from its buried tip toward the gap."""
+        length = self.rig.support_length
+        if not length:
+            raise ValueError("单端试样没有支承胶块")
+        z = np.asarray(z, float)
+        if not np.all(np.isfinite(z) & (z >= 0) & (z <= length)):
+            raise ValueError("坐标须落在支承端埋长内")
+        end = self.support_c * point.force
+        if not 0 <= end < self.u0:
+            raise ValueError("支承端已超出完好段")
+        amplitude = end / cosh(self.beta * length)
+        u = amplitude * np.cosh(self.beta * z)
+        t = self.K * u
+        return {
+            "displacement": u,
+            "slip": t / self.k,
+            "layer": self.ca * t,
+            "rubber": self.cm * t,
+            "traction": t,
+            "axial": self.EA * self.beta * amplitude * np.sinh(self.beta * z),
+            "softening": np.zeros_like(z),
         }
 
     def work_density(self, slip):
